@@ -271,7 +271,7 @@ async function switchServerInProject(
   const global = readMcpServerConfig({ agentDir, internals, scope: "global", name });
   if (typeof global === "string") return mcpRefusalResponse(409, "server-invalid", global, { name });
   if (enabled && findWebPasswordField(global.config, internals)) {
-    return refusal(409, "web-password", `"${name}" references PI_WEB_PASSWORD, so 锋矢 does not turn it on`, { name });
+    return mcpRefusalResponse(409, "web-password", `"${name}" references PI_WEB_PASSWORD, so 锋矢 does not turn it on`, { name });
   }
   try {
     const { value: outcome, path } = await setMcpServerEnabledInProject(target, name, enabled);
