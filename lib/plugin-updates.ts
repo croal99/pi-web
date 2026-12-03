@@ -11,7 +11,9 @@ import { gt, maxSatisfying, rcompare, valid, validRange } from "semver";
 import type { PluginScope, PluginUpdateResult } from "@/lib/api-types";
 import { nodeCliInvocation } from "./node-cli";
 import { parseNpmSource } from "./npm-source";
+import { sanitizeProjectCommandEnvironment } from "./project-command-env";
 import { getProjectTrustStatus } from "./project-trust";
+import { errorMessage } from "./errors";
 
 const execFileAsync = promisify(execFile);
 
@@ -33,7 +35,8 @@ type CheckOptions = {
   runCommand?: CommandRunner;
 };
 
-function toPluginScope(scope: ConfiguredPackage["scope"]): PluginScope {
+/** `project` stays `project`; anything else is a global package. */
+export function toPluginScope(scope: unknown): PluginScope {
   return scope === "project" ? "project" : "global";
 }
 
@@ -77,6 +80,19 @@ function result(
   };
 }
 
+/**
+ * The environment of an update check's `npm view` / `git` child: the host's
+ * without `PORT`, `NODE_ENV`, `NEXT_*` and `PI_WEB_PASSWORD` (ADR 0001). npm
+ * runs in the project folder and reads its `.npmrc`, which expands `${VAR}`
+ * from this environment into the registry it names, auth tokens included.
+ */
+export function updateCheckEnvironment(
+  overrides?: NodeJS.ProcessEnv,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return sanitizeProjectCommandEnvironment(overrides ? { ...base, ...overrides } : base);
+}
+
 async function runCommand(
   command: string,
   args: string[],
@@ -87,7 +103,7 @@ async function runCommand(
   const invocation = command === "npm" ? nodeCliInvocation("npm", args) : { command, args };
   const { stdout } = await execFileAsync(invocation.command, invocation.args, {
     cwd: options.cwd,
-    env: options.env ? { ...process.env, ...options.env } : process.env,
+    env: updateCheckEnvironment(options.env),
     encoding: "utf8",
     timeout: 10_000,
   });
@@ -202,7 +218,7 @@ export async function checkPluginUpdates(
         ? await checkNpmPackage(pkg, cwd, npmCommand, runner)
         : await checkGitPackage(pkg, runner);
     } catch (error) {
-      return result(pkg, "error", error instanceof Error ? error.message : String(error));
+      return result(pkg, "error", errorMessage(error));
     }
   }));
 }

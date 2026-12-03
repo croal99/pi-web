@@ -10,7 +10,8 @@ import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { parseCompactionSummary } from "@/lib/compaction-summary";
 import { getAssistantErrorMessage, getThinkingPreview, hasAssistantAnswer, isAssistantAborted, isAssistantTruncated, isEmptyThinkingBlock, splitThinkingPieces } from "@/lib/message-display";
-import { formatTurnDuration } from "@/lib/turn-duration";
+import { stripAnsi } from "@/lib/ansi";
+import { formatTurnDuration, recordedMs } from "@/lib/turn-duration";
 import { toolClockMs, type ToolClock, type ToolClocks } from "@/lib/tool-clock";
 import { diffGapLabel, parseUnifiedPatch, unifiedDiffLines, type SplitDiffCell, type SplitDiffFile, type SplitDiffGap, type UnifiedDiffLine } from "@/lib/patch";
 import { editPreviewFile } from "@/lib/edit-preview";
@@ -43,6 +44,8 @@ import type {
   ToolCallContent,
   ThinkingContent,
 } from "@/lib/types";
+import { isRecord } from "@/lib/is-record";
+import { errorMessage } from "@/lib/errors";
 
 // CJK chars ~1 token each (GLM/DeepSeek/GPT-o200k); other chars ~4 chars/token.
 const CJK_PATTERN = /[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\u{20000}-\u{2fa1f}\uac00-\ud7af]/u;
@@ -205,6 +208,8 @@ interface Props {
   searchBlock?: AssistantContentBlock;
   /** `message` as the composer takes it back: pi's /fork puts the forked message in the editor. */
   onFork?: (entryId: string, message: UserMessage) => void;
+  /** The entry "New session" forks from while `entryId` is unknown: a user message sent during the run (#1746). */
+  forkEntryId?: string;
   forking?: boolean;
   onEditContent?: (message: UserMessage, entryId: string) => void;
   onCancelEdit?: () => void;
@@ -293,9 +298,9 @@ function haveSameRelevantToolEntries<T>(
   return true;
 }
 
-export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlock, onFork, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, turnDurationMs, onCompact, isCompacting, compactError }: Props) {
+export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlock, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, turnDurationMs, onCompact, isCompacting, compactError }: Props) {
   if (message.role === "user") {
-    return <UserMessageView message={message as UserMessage} cwd={cwd} onOpenFile={onOpenFile} entryId={entryId} onFork={onFork} forking={forking} onEditContent={onEditContent} onCancelEdit={onCancelEdit} isEditing={isEditing} />;
+    return <UserMessageView message={message as UserMessage} cwd={cwd} onOpenFile={onOpenFile} entryId={entryId} onFork={onFork} forkEntryId={entryId ?? forkEntryId} forking={forking} onEditContent={onEditContent} onCancelEdit={onCancelEdit} isEditing={isEditing} />;
   }
   if (message.role === "assistant") {
     return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} toolClocks={toolClocks} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} searchBlock={searchBlock} writtenFiles={writtenFiles} turnDurationMs={turnDurationMs} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} />;
@@ -326,6 +331,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.entryId === next.entryId
     && prev.searchBlock === next.searchBlock
     && prev.onFork === next.onFork
+    && prev.forkEntryId === next.forkEntryId
     && prev.forking === next.forking
     && prev.onEditContent === next.onEditContent
     && prev.onCancelEdit === next.onCancelEdit
@@ -340,12 +346,13 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.compactError === next.compactError;
 });
 
-function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, onEditContent, onCancelEdit, isEditing }: {
+function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing }: {
   message: UserMessage;
   cwd?: string;
   onOpenFile?: (filePath: string, page?: number) => void;
   entryId?: string;
   onFork?: (entryId: string, message: UserMessage) => void;
+  forkEntryId?: string;
   forking?: boolean;
   onEditContent?: (message: UserMessage, entryId: string) => void;
   onCancelEdit?: () => void;
@@ -383,7 +390,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
     : "";
 
   const time = formatTime(message.timestamp);
-  const canFork = !!entryId && !!onFork;
+  const canFork = !!forkEntryId && !!onFork;
   const copyTarget = commandText ?? content;
   const editTarget = commandText ? replaceUserMessageText(message, commandText) : message;
 
@@ -617,7 +624,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
               )}
               {canFork && (
                 <button
-                  onClick={() => { onFork!(entryId!, editTarget); }}
+                  onClick={() => { onFork!(forkEntryId!, editTarget); }}
                   disabled={forking}
                    title={forking ? t("i18n.creatingSession") : t("i18n.newSessionTitle")}
                   style={{
@@ -768,7 +775,7 @@ function AssistantMessageView({
   // Thinking duration of a completed message: the whole response's generation time, which pi
   // records since 1.1 (`durationMs`, from the request's start). Older messages only have
   // timestamps: the time since the previous message.
-  const messageDurationMs = message.role === "assistant" ? recordedDurationMs(message.durationMs) : undefined;
+  const messageDurationMs = message.role === "assistant" ? recordedMs(message.durationMs) : undefined;
   const thinkingDurationFromFile = useMemo<number | undefined>(() => {
     const ms = messageDurationMs ?? (message.timestamp && prevTimestamp ? message.timestamp - prevTimestamp : undefined);
     if (ms === undefined) return undefined;
@@ -783,7 +790,7 @@ function AssistantMessageView({
     const map = new Map<string, number>();
     if (!toolResults) return map;
     for (const [callId, result] of toolResults) {
-      const ms = recordedDurationMs(result.durationMs)
+      const ms = recordedMs(result.durationMs)
         ?? (result.timestamp && message.timestamp ? result.timestamp - message.timestamp : undefined);
       if (ms !== undefined && ms >= TOOL_DURATION_MIN_MS) map.set(callId, ms);
     }
@@ -807,7 +814,7 @@ function AssistantMessageView({
   const copyContent = () => {
     // A refused copy is silent: no "Copied", and the rejection is handled
     // so it never surfaces as an unhandled one (lib/clipboard.ts).
-    copyText(textContent).then(() => {
+    copyText(stripAnsi(textContent)).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     }, () => {});
@@ -1027,14 +1034,18 @@ function BlockView({ block, searchTarget, toolResults, toolsNotRun, isStreaming,
 }
 
 function TextBlock({ block, isStreaming, cwd, onOpenFile }: { block: TextContent; isStreaming?: boolean; cwd?: string; onOpenFile?: (filePath: string, page?: number) => void }) {
-  return <SafeMarkdownBody isStreaming={isStreaming} cwd={cwd} onOpenFile={onOpenFile}>{block.text}</SafeMarkdownBody>;
+  // pi's TUI hands the text to the terminal, which draws a model's escape sequences as styling;
+  // a browser would show them as raw "[38;5;5m" (#1753).
+  return <SafeMarkdownBody isStreaming={isStreaming} cwd={cwd} onOpenFile={onOpenFile}>{stripAnsi(block.text)}</SafeMarkdownBody>;
 }
 
 // A model looping in its thinking can write megabytes. As one text node, every
 // streamed chunk laid all of it out again (the prompt anchor reads layout after
 // each commit). As pieces, only the last one changes. Thinking that fits one
 // piece stays one text node.
-function ThinkingText({ text }: { text: string }) {
+function ThinkingText({ text: rawText }: { text: string }) {
+  // Escape sequences dropped, as in TextBlock (#1753).
+  const text = useMemo(() => stripAnsi(rawText), [rawText]);
   const pieces = useMemo(() => splitThinkingPieces(text), [text]);
   if (pieces.length === 1) return text;
   // No memo: React already skips a div whose text is unchanged, and a memo
@@ -1098,7 +1109,7 @@ export function ThinkingBlock({ block, duration, sessionId, entryId, blockIndex 
       })
       .catch((err) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
+          setError(errorMessage(err));
           setLoading(false);
         }
       });
@@ -1172,11 +1183,6 @@ function isSubagentToolDetails(value: unknown): value is SubagentToolDetails {
   if (!value || typeof value !== "object") return false;
   const details = value as Partial<SubagentToolDetails>;
   return details.kind === "pi-web-subagent" && typeof details.sessionId === "string";
-}
-
-/** A duration pi recorded on a message, or undefined when there is none to trust. */
-function recordedDurationMs(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 /** Below this a tool card shows no time: it would read 0.0s on every quick read or search. */
@@ -1275,6 +1281,7 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
   const isError = (result?.isError ?? false)
     || (isApplyPatchToolName(block.toolName) && applyPatchResultHasFailures(result?.details));
   const subagent = isSubagentToolDetails(result?.details) ? result.details : null;
+  const imageUnsupportedBy = readImageUnsupportedModel(block.toolName, result?.details);
   const codemodeCallCount = codemode ? codemode.calls.length + codemode.omitted : 0;
 
   return (
@@ -1389,6 +1396,23 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
 
       {/* ── Result images — always visible, independent of the collapsed details ── */}
       {resultImages.length > 0 && <ResultImages images={resultImages} isError={isError} />}
+
+      {/* ── The model saw a placeholder for the image above: shown collapsed too, as pi's TUI does ── */}
+      {imageUnsupportedBy && (
+        <div
+          data-image-unsupported-notice
+          style={{
+            padding: "6px 10px",
+            color: TRANSCRIPT_NOTICE_WARNING_COLOR,
+            fontSize: "calc(12px + var(--chat-font-size-offset, 0px))",
+            lineHeight: 1.5,
+            background: "var(--bg)",
+            borderTop: "1px solid rgba(34,197,94,0.15)",
+          }}
+        >
+          {t("chat.readImageUnsupported", { model: imageUnsupportedBy })}
+        </div>
+      )}
 
       {/* ── Expanded: a pending edit's diff, from its arguments ── */}
       {editPreview && (
@@ -1790,8 +1814,15 @@ function singlePatchPath(text: string | undefined): string | null {
   return files?.length === 1 ? stackedFilePath(files[0]) || null : null;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+/**
+ * The model a `read` result says saw a placeholder instead of its image. pi 1.6 keeps this out of the
+ * content the model gets and records it in `details.imageUnsupportedByModel` (#12131); its TUI read
+ * renderer draws it under the card, collapsed or not.
+ */
+export function readImageUnsupportedModel(toolName: string, details: unknown): string | null {
+  if (toolName !== "read" || !isRecord(details)) return null;
+  const model = details.imageUnsupportedByModel;
+  return typeof model === "string" && model !== "" ? model : null;
 }
 
 function ResultImages({ images, isError }: { images: ImageContent[]; isError: boolean }) {

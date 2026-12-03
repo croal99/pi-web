@@ -723,16 +723,24 @@ test("locks built-in command submission until it settles", async () => {
     onBuiltinCommand: async () => new Promise((resolve) => { callback.resolve = resolve; }),
     setBuiltinCommandPending(value) { callback.pendingStates.push(value); },
     valueRef: { current: "/reload" },
+    draftKeyRef: { current: "session-a" },
+    holdStoredDraft(key) {
+      callback.holds.push(key);
+      return () => callback.holds.push(`released ${key}`);
+    },
   });
   callback.pendingStates = [];
+  callback.holds = [];
 
   const first = callback("/reload");
   assert.deepEqual(callback.pendingStates, [true]);
   assert.equal(await callback("/reload"), true);
   assert.deepEqual(callback.pendingStates, [true]);
+  assert.deepEqual(callback.holds, ["session-a"], "a second press takes no second hold");
   callback.resolve({ handled: true });
   assert.equal(await first, true);
   assert.deepEqual(callback.pendingStates, [true, false]);
+  assert.deepEqual(callback.holds, ["session-a", "released session-a"]);
 });
 
 test("keeps only read-only built-ins available while a run is active", () => {
@@ -1155,6 +1163,34 @@ test("a capped composer keeps its scroll while it regrows, so a caret at the end
   autoGrowTextarea(tall);
   assert.equal(tall.style.height, "200px");
   assert.equal(tall.scrollTop, 40, "the auto-height reset does not leave the box scrolled back to the top");
+});
+
+test("a re-wrapped draft keeps a caret at the end visible instead of replaying the old offset", () => {
+  // As when a run's Steer / Follow-up / Side-chat buttons narrow the composer:
+  // the text wraps taller with no keystroke, so no browser caret scroll comes.
+  const ta = {
+    value: "many\nlines",
+    selectionEnd: "many\nlines".length,
+    scrollTop: 158,
+    style: { height: "", overflowY: "" },
+    get scrollHeight() { return 1075; },
+    clientHeight: 200,
+  };
+  autoGrowTextarea(ta);
+  assert.equal(ta.scrollTop, 1075, "an end caret follows the text to its bottom");
+});
+
+test("a caret inside the text keeps the scroll it had while the box regrows", () => {
+  const ta = {
+    value: "many\nlines",
+    selectionEnd: 3,
+    scrollTop: 158,
+    style: { height: "", overflowY: "" },
+    get scrollHeight() { return 1075; },
+    clientHeight: 200,
+  };
+  autoGrowTextarea(ta);
+  assert.equal(ta.scrollTop, 158, "a mid-text caret cannot be positioned, so the old offset stays");
 });
 
 test("a programmatic caret at the end scrolls an overflowing box to its bottom, a mid-text caret does not", () => {

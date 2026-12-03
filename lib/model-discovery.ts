@@ -1,3 +1,4 @@
+import { isRecord } from "./is-record";
 const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type EffortLevel = typeof EFFORT_LEVELS[number];
 
@@ -27,10 +28,6 @@ const EFFORT_LIST_FIELDS = ["supported_efforts", "supportedEfforts", "reasoning_
 
 // pi's models.json accepts `text` and `image`; a gateway may advertise more.
 const INPUT_MODALITIES = new Set(["text", "image"]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function cleanString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -143,6 +140,11 @@ export function parseDiscoveredModels(value: unknown): DiscoveredModel[] {
   }));
 }
 
+// A Google base URL's own API version (`/v1`, `/v1beta`, `/v1alpha`, `/v1beta1`):
+// pi sends Google requests under the base URL as given (apiVersion ""), so the
+// model list is there too. Anthropic's SDK adds `/v1` to its base URL itself.
+const GOOGLE_API_VERSION_SEGMENT = /\/v\d+(?:(?:alpha|beta)\d*)?$/i;
+
 export function buildModelsListUrl(baseUrl: string, api: string): URL {
   const url = new URL(baseUrl.trim());
   const trimmedPath = url.pathname.replace(/\/+$/, "");
@@ -150,7 +152,7 @@ export function buildModelsListUrl(baseUrl: string, api: string): URL {
   if (!/\/models$/i.test(trimmedPath)) {
     let path = trimmedPath;
     if (api === "anthropic-messages" && !/\/v\d+(?:beta)?$/i.test(path)) path += "/v1";
-    if (api === "google-generative-ai" && !/\/v\d+(?:beta)?$/i.test(path)) path += "/v1beta";
+    if (api === "google-generative-ai" && !GOOGLE_API_VERSION_SEGMENT.test(path)) path += "/v1beta";
     url.pathname = `${path}/models`.replace(/\/+/g, "/");
   }
 
