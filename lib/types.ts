@@ -113,6 +113,8 @@ export interface BashExecutionMessage {
   cancelled?: boolean;
   truncated?: boolean;
   fullOutputPath?: string;
+  /** Why a truncated output could not be saved to a temp file (pi 1.6.1). */
+  fullOutputError?: string;
   excludeFromContext?: boolean;
   timestamp?: number;
 }
@@ -213,6 +215,8 @@ export type ExtensionUiRequest =
       method: "custom";
       lines: string[];
       closed?: boolean;
+      /** pi-web's own: a web card answers this request (ADR 0008); `lines` are its fallback. */
+      webCard?: { toolCallId: string };
     };
 
 export type BlockingExtensionUiRequest = Extract<
