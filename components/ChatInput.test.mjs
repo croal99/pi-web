@@ -12,9 +12,10 @@ const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const { ChatInput, ModelErrorBanner, ModelScopeWarningBanner, RUN_END_CLICK_GUARD_MS, filterModelOptions, isRunEndStrayClick, modelSupportsImageInput, stacksComposerLayout } = await jiti.import("./ChatInput.tsx");
 const { autoGrowTextarea, scrollTextareaCaretIntoView, replaceLinksWithMarkdown, replaceTextareaRange } = await jiti.import("../lib/composer-textarea.ts");
 const { attachPickedFiles, canRestoreUserMessage, getUserMessageText, getUserMessageDraftImages, readImageFile } = await jiti.import("../lib/composer-images.ts");
-const { canRunBuiltinSlashCommandWhileStreaming, isExactSlashCommand, offersBuiltinSlashCommandWhileStreaming, submitsSlashCommandOnEnter } = await jiti.import("../lib/composer-slash-commands.ts");
-const { cycleListIndex, getUpwardMenuMaxHeight } = await jiti.import("../lib/composer-menus.ts");
+const { BUILTIN_SLASH_COMMANDS, canRunBuiltinSlashCommandWhileStreaming, isExactSlashCommand, offersBuiltinSlashCommandWhileStreaming, submitsSlashCommandOnEnter } = await jiti.import("../lib/composer-slash-commands.ts");
+const { cycleListIndex, getUpwardMenuMaxHeight, showCompletionMenu } = await jiti.import("../lib/composer-menus.ts");
 const { composerKeyAction } = await jiti.import("../lib/composer-keys.ts");
+const { effectiveEnterSendMode } = await jiti.import("../hooks/useEnterSendMode.ts");
 const { pasteIntoComposer } = await jiti.import("../lib/composer-paste.ts");
 const { canClearBuiltinCommandInput, queueDraft, runLockedBuiltinCommand, sendDraft } = await jiti.import("../lib/composer-send.ts");
 const { ModelSelector, chooseModelOption } = await jiti.import("./ModelSelector.tsx");
@@ -70,11 +71,13 @@ test("a phone stacks the streaming buttons under the draft instead of beside it"
 });
 
 // composerKeyAction's state from the composer's own names (the cases below were written
-// against them), with a streaming, idle-menu composer as the default.
+// against them), with a streaming, idle-menu composer as the default. `enterSendMode` is
+// the Send key stored on this browser ("unset": none), turned into the shortcut in effect
+// as useEnterSendMode does.
 function keyState(overrides) {
   const old = {
     now: 1000, lastCompositionEndAtRef: { current: 0 },
-    isMobile: false, isStreaming: true, enterSendMode: "enter", extensionUiOpen: false, extensionUiWaiting: false,
+    isMobile: false, isStreaming: true, enterSendMode: "unset", extensionUiOpen: false, extensionUiWaiting: false,
     onSteer() {}, onFollowUp() {}, onAbort: undefined,
     historyMenuOpen: false, inputHistory: ["previous"], historyActiveIndex: 0,
     slashMenuOpen: false, slashQuery: null, displayedSlashCommands: [{}], slashActiveIndex: 0,
@@ -87,7 +90,7 @@ function keyState(overrides) {
   return {
     now: old.now,
     lastCompositionEndAt: old.lastCompositionEndAtRef.current,
-    isMobile: old.isMobile, enterSendMode: old.enterSendMode, isStreaming: old.isStreaming,
+    isMobile: old.isMobile, enterSendMode: effectiveEnterSendMode(old.enterSendMode, old.isMobile), isStreaming: old.isStreaming,
     extensionUiOpen: old.extensionUiOpen, extensionUiWaiting: old.extensionUiWaiting,
     canSteer: Boolean(old.onSteer), canFollowUp: Boolean(old.onFollowUp), canAbort: Boolean(old.onAbort),
     argumentCompletionOwnsEscape: () => false,
@@ -146,7 +149,20 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
     ["Ctrl+Enter mode: Enter picks from history", {}, { enterSendMode: "ctrlEnter", historyMenuOpen: true }, "history"],
     ["Ctrl+Enter mode: Enter completes an exact slash command instead of sending it", {}, { enterSendMode: "ctrlEnter", isStreaming: false, slashMenuOpen: true, slashQuery: "copy", value: "/copy", displayedSlashCommands: [{ name: "copy", source: "builtin" }] }, "slash"],
     ["Ctrl+Enter mode: Ctrl+Enter sends an exact slash command", { ctrlKey: true }, { enterSendMode: "ctrlEnter", isStreaming: false, slashMenuOpen: true, slashQuery: "copy", value: "/copy", displayedSlashCommands: [{ name: "copy", source: "builtin" }] }, "send"],
-    ["mobile ignores Ctrl+Enter mode for plain Enter", {}, { enterSendMode: "ctrlEnter", isMobile: true }, "native"],
+    ["mobile without a choice: Enter inserts a newline", {}, { isMobile: true }, "native"],
+    ["mobile without a choice: Enter leaves the file menu to the newline", {}, { isMobile: true, atMenuOpen: true, atQuery: {} }, "native"],
+    ["mobile without a choice: Ctrl+Enter picks a file", { ctrlKey: true }, { isMobile: true, atMenuOpen: true, atQuery: {} }, "file"],
+    ["mobile Ctrl+Enter mode: Enter inserts a newline", {}, { enterSendMode: "ctrlEnter", isMobile: true }, "native"],
+    // Enter sends on a phone once Send key is set to Enter there (#1993).
+    ["mobile Enter mode: Enter sends", {}, { enterSendMode: "enter", isMobile: true, isStreaming: false }, "send"],
+    ["mobile Enter mode: Enter steers", {}, { enterSendMode: "enter", isMobile: true }, "steer"],
+    ["mobile Enter mode: Alt+Enter follows up", { altKey: true }, { enterSendMode: "enter", isMobile: true }, "followup"],
+    ["mobile Enter mode: Shift+Enter inserts a newline", { shiftKey: true }, { enterSendMode: "enter", isMobile: true }, "native"],
+    ["mobile Enter mode: composition keeps its Enter", {}, { enterSendMode: "enter", isMobile: true, isComposingRef: { current: true } }, "native"],
+    ["mobile Enter mode: composition grace blocks sending", {}, { enterSendMode: "enter", isMobile: true, lastCompositionEndAtRef: { current: 950 } }, "prevented"],
+    ["mobile Enter mode: Enter picks a file", {}, { enterSendMode: "enter", isMobile: true, atMenuOpen: true, atQuery: {} }, "file"],
+    ["mobile Enter mode: Enter picks from history", {}, { enterSendMode: "enter", isMobile: true, historyMenuOpen: true }, "history"],
+    ["mobile Enter mode: Enter sends an exact slash command", {}, { enterSendMode: "enter", isMobile: true, isStreaming: false, slashMenuOpen: true, slashQuery: "copy", value: "/copy", displayedSlashCommands: [{ name: "copy", source: "builtin" }] }, "send"],
     // An extension's dialog hides the menus (#1678): Enter must not pick from one the user cannot see.
     ["an open extension dialog hides slash completion", {}, { isStreaming: false, extensionUiOpen: true, slashMenuOpen: true, slashQuery: "help" }, "send"],
     ["an open extension dialog hides file completion", {}, { isStreaming: false, extensionUiOpen: true, atMenuOpen: true, atQuery: {} }, "send"],
@@ -308,6 +324,29 @@ test("a plain-text paste the browser dropped is inserted from the event's own te
   assert.deepEqual(paste({ text: "gone", connected: false }).inserted, []);
 });
 
+test("slash and session menus hide a miss without waiting for whitespace", () => {
+  assert.equal(showCompletionMenu("usr/local/bin", 0), false);
+  assert.equal(showCompletionMenu("2090", 0), false);
+  assert.equal(showCompletionMenu("agent harness", 0, true), true);
+  assert.equal(showCompletionMenu("agent harness", 0), false);
+  assert.equal(showCompletionMenu("agent", 1), true);
+  assert.equal(showCompletionMenu("", 0), true);
+});
+
+test("an empty menu can be dismissed but leaves the caret keys alone; IME owns its arrows", () => {
+  const slash = keyState({ value: "/usr/bin", slashMenuOpen: true, slashQuery: "usr/bin", displayedSlashCommands: [] });
+  const hash = keyState({ value: "see #2090", hashMenuOpen: true, hashQuery: { start: 4, query: "2090" } });
+  const commands = keyState({ value: "/", slashMenuOpen: true, slashQuery: "", displayedSlashCommands: BUILTIN_SLASH_COMMANDS });
+  for (const key of ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]) {
+    assert.equal(composerKeyAction({ key }, slash).type, "native");
+    assert.equal(composerKeyAction({ key }, hash).type, "native");
+    assert.equal(composerKeyAction({ key }, commands).type, "moveSlash");
+    assert.equal(composerKeyAction({ key, isComposing: true }, commands).type, "native");
+  }
+  assert.equal(composerKeyAction({ key: "Escape" }, slash).type, "closeSlash");
+  assert.equal(composerKeyAction({ key: "Escape" }, hash).type, "closeHash");
+});
+
 test("file mention arrows wrap around the match list", () => {
   const move = (key, atActiveIndex, length) => {
     const action = composerKeyAction(
@@ -381,6 +420,19 @@ test("the draft takes its text's direction", () => {
   );
 
   assert.match(html, /<textarea[^>]*\bdir="auto"/);
+});
+
+test("the composer textarea hides horizontal overflow so Safari does not draw a horizontal scrollbar over the placeholder", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(I18nProvider, null, React.createElement(ChatInput, {
+      onSend() {}, onAbort() {},
+    })),
+  );
+
+  const textareaTag = html.match(/<textarea\b[^>]*>/)?.[0] ?? "";
+  assert.match(textareaTag, /overflow-x:hidden/);
+  assert.match(textareaTag, /overflow-y:hidden/);
+  assert.doesNotMatch(textareaTag, /overflow:auto/);
 });
 
 test("ignores a pointer click that reaches Stop's slot just as the run ends", () => {

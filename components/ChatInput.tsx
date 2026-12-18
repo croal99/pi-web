@@ -27,17 +27,22 @@ import {
 } from "@/lib/draft-store";
 import { MAX_ATTACHED_IMAGE_BYTES, MAX_ATTACHED_IMAGES } from "@/lib/image-attachments";
 import {
+  AT_RESULT_LIMIT,
   buildEntriesFromFiles,
   buildAtInsertText,
   extractAtQuery,
   filterFileEntries,
+  narrowPathListing,
   type AtQueryMatch,
   type FileIndexEntry,
+  type PathListingResponse,
 } from "@/lib/file-fuzzy";
+import { isOutsideCwdPathQuery, lastPathSeparator } from "@/lib/at-path";
+import { useDebouncedQuery } from "@/hooks/useDebouncedQuery";
 import { extractHashQuery, filterSessionEntries, HASH_RESULT_LIMIT, type HashQueryMatch } from "@/lib/session-fuzzy";
 import { canAddSessionReference, referenceTitle, withSessionReferences, type SessionReferenceTarget } from "@/lib/session-reference-target";
 import { formatShortRelativeTime } from "@/lib/i18n/format";
-import { getMarkdownListContinuation } from "@/lib/markdown-list-continuation";
+import { getMarkdownListContinuation, getMarkdownListIndentEdit } from "@/lib/markdown-list-continuation";
 import { quoteSeparator } from "@/lib/quoted-selection";
 import { formatCompactCount } from "@/lib/session-stats-format";
 import { FolderIcon, getFileIcon } from "./FileIcons";
@@ -51,7 +56,7 @@ import { useFontPreferences } from "@/hooks/useFontPreferences";
 import type { ToolPreset } from "@/lib/tool-presets";
 import { SelectorRow } from "./SelectorRow";
 import { ModelSelector, type ModelSelectorOption } from "./ModelSelector";
-import { subscribeUpwardMenuMaxHeight } from "@/lib/composer-menus";
+import { showCompletionMenu, subscribeUpwardMenuMaxHeight } from "@/lib/composer-menus";
 import { composerKeyAction } from "@/lib/composer-keys";
 import { pasteIntoComposer } from "@/lib/composer-paste";
 import { builtinCommandFocusEffect, queueDraft, runLockedBuiltinCommand, sendDraft } from "@/lib/composer-send";
@@ -256,7 +261,7 @@ function QueuedMessageRow({ kind, text }: { kind: "steer" | "follow-up"; text: s
       >
         {kind}
       </span>
-      <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{text}</span>
+      <span dir="auto" style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{text}</span>
     </div>
   );
 }
@@ -487,6 +492,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const bashMode = attachedImages.length === 0 && attachedReferences.length === 0 && trimmedValue.startsWith("!");
   const bashExcluded = bashMode && trimmedValue.startsWith("!!");
   const [argumentCompletions, setArgumentCompletions] = useState<Array<{ value: string; label: string; description?: string }>>([]);
+  const argumentCompletionsRef = useRef(argumentCompletions);
+  argumentCompletionsRef.current = argumentCompletions;
   const [argumentCompletionIndex, setArgumentCompletionIndex] = useState(0);
   const [argumentCompletionMaxHeight, setArgumentCompletionMaxHeight] = useState<number | null>(null);
   const [argumentCaretRevision, setArgumentCaretRevision] = useState(0);
@@ -508,7 +515,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const builtinCommandFocusRef = useRef<HTMLTextAreaElement | null>(null);
   const [fileIndex, setFileIndex] = useState<{ cwd: string; entries: FileIndexEntry[]; truncated: boolean } | null>(null);
   const [fileIndexLoading, setFileIndexLoading] = useState(false);
-  const [atServerResult, setAtServerResult] = useState<{ cwd: string; query: string; matches: FileIndexEntry[] } | null>(null);
   const [skillDormancyState, setSkillDormancyState] = useState<{
     cwd: string;
     values: Record<string, boolean>;
@@ -982,15 +988,20 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     if (!ta) return;
     // Shift+Enter on desktop, Enter on mobile keyboards: every newline the
     // textarea inserts arrives here, while IME confirmations and sends do not.
+    // The new item and the numbers it shifts further down are one undoable edit.
     const continueList = (event: InputEvent) => {
-      if (event.inputType !== "insertLineBreak" || event.isComposing) return;
-      const edit = getMarkdownListContinuation(ta.value, ta.selectionStart, ta.selectionEnd);
+      if (event.inputType !== "insertLineBreak" || !event.cancelable || event.defaultPrevented) return;
+      if (event.isComposing || isComposingRef.current) return;
+      const { selectionStart, selectionEnd } = ta;
+      const edit = getMarkdownListContinuation(ta.value, selectionStart, selectionEnd);
       if (!edit) return;
-      event.preventDefault();
       ta.setSelectionRange(edit.start, edit.end);
-      // insertText keeps the edit on the native undo stack and fires the input
-      // event that updates the controlled value.
-      document.execCommand(edit.text ? "insertText" : "delete", false, edit.text);
+      if (!document.execCommand(edit.text ? "insertText" : "delete", false, edit.text)) {
+        ta.setSelectionRange(selectionStart, selectionEnd);
+        return; // The browser can still perform the original edit.
+      }
+      event.preventDefault();
+      ta.setSelectionRange(edit.caret, edit.caret);
     };
     ta.addEventListener("beforeinput", continueList);
     return () => ta.removeEventListener("beforeinput", continueList);
@@ -1047,8 +1058,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     groups: groupedSlashCommands,
   } = buildSlashCommandLayout(filteredSlashCommands, skillDormancy, slashQuery ?? "");
   const {
-    open: slashMenuOpen, index: slashActiveIndex, select: setSlashActiveIndex, close: closeSlashMenu,
+    open: slashTokenOpen, index: slashActiveIndex, select: setSlashActiveIndex, close: closeSlashMenu,
   } = useTokenMenu(slashQuery, displayedSlashCommands.length);
+  const slashMenuOpen = slashTokenOpen && showCompletionMenu(slashQuery, displayedSlashCommands.length, slashCommandsLoading);
 
   const slashCommandCountLabel = filteredSlashCommands.length === 1
     ? t(slashQuery ? "chat.match" : "chat.command")
@@ -1085,41 +1097,60 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   }, []);
 
   const atQueryText = atQuery?.query ?? null;
+  // A token naming a directory as the filesystem has it (`../`, `./`, `~/`,
+  // absolute) lists that directory on demand (app/api/file-index/browse)
+  // instead of filtering the project index.
+  const atPathQuery = atQueryText !== null && isOutsideCwdPathQuery(atQueryText) ? atQueryText : null;
   const atLocalMatches: FileIndexEntry[] = React.useMemo(() => (
-    atQueryText !== null && fileIndex && fileIndex.cwd === cwd
+    atQueryText !== null && atPathQuery === null && fileIndex && fileIndex.cwd === cwd
       ? filterFileEntries(fileIndex.entries, atQueryText)
       : []
-  ), [atQueryText, fileIndex, cwd]);
+  ), [atQueryText, atPathQuery, fileIndex, cwd]);
 
   // When the client index is truncated (repo larger than the index cap),
   // local filtering cannot see deep files, so queries are also ranked
   // server-side against the full listing. Local matches render immediately
   // and are replaced when the (debounced) server result for the current
   // query arrives; stale responses are ignored via the query/cwd tag.
-  const needsServerSearch = Boolean(atQueryText && fileIndex?.truncated && fileIndex.cwd === cwd);
-  useEffect(() => {
-    if (!needsServerSearch || !cwd || !atQueryText) return;
-    const fetchCwd = cwd;
-    const query = atQueryText;
-    const timer = setTimeout(() => {
-      fetch(`/api/file-index?cwd=${encodeURIComponent(fetchCwd)}&q=${encodeURIComponent(query)}`)
-        .then((res) => {
-          if (!res.ok) throw new Error(`file search failed: ${res.status}`);
-          return res.json() as Promise<{ matches?: FileIndexEntry[] }>;
-        })
-        .then((data) => setAtServerResult({ cwd: fetchCwd, query, matches: data.matches ?? [] }))
-        .catch(() => {
-          // Keep showing local matches; the next keystroke retries.
-        });
-    }, 150);
-    return () => clearTimeout(timer);
-  }, [needsServerSearch, atQueryText, cwd]);
+  const needsServerSearch = Boolean(atPathQuery === null && atQueryText && fileIndex?.truncated && fileIndex.cwd === cwd);
+  // A failed search leaves the local matches up; the next keystroke retries.
+  const indexSearch = useDebouncedQuery<{ matches?: FileIndexEntry[] }>(
+    needsServerSearch && cwd && atQueryText
+      ? `/api/file-index?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(atQueryText)}`
+      : null,
+  );
+  const serverResultInUse = indexSearch.data !== null;
 
-  const serverResultInUse = needsServerSearch
-    && atServerResult !== null
-    && atServerResult.cwd === cwd
-    && atServerResult.query === atQueryText;
-  const atMatches: FileIndexEntry[] = serverResultInUse ? atServerResult.matches : atLocalMatches;
+  // Debounced like the index search: one request per paused prefix, under the
+  // prefix as typed. While the next one is in flight, the previous listing
+  // narrows by the segment begun when it listed the same directory, so typing
+  // on inside a directory never blanks the menu.
+  const pathListing = useDebouncedQuery<PathListingResponse>(
+    atPathQuery !== null && cwd
+      ? `/api/file-index/browse?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(atPathQuery)}`
+      : null,
+  );
+  const pathListingData = pathListing.data;
+  const lastPathListing = useRef<{ cwd: string; query: string; data: PathListingResponse } | null>(null);
+  useEffect(() => {
+    if (pathListingData && atPathQuery !== null && cwd) lastPathListing.current = { cwd, query: atPathQuery, data: pathListingData };
+  }, [pathListingData, atPathQuery, cwd]);
+
+  // The menu shows AT_RESULT_LIMIT rows like the index does; a listing with
+  // more keeps its count for the label.
+  const atMatches: FileIndexEntry[] = React.useMemo(() => {
+    if (atPathQuery !== null) {
+      // Another session's `../` is another folder: only this cwd's listing narrows.
+      const last = lastPathListing.current?.cwd === cwd ? lastPathListing.current : null;
+      const entries = pathListingData?.entries ?? narrowPathListing(atPathQuery, last);
+      return entries.slice(0, AT_RESULT_LIMIT);
+    }
+    return serverResultInUse && indexSearch.data ? indexSearch.data.matches ?? [] : atLocalMatches;
+  }, [atPathQuery, pathListingData, serverResultInUse, indexSearch.data, atLocalMatches, cwd]);
+  const atMatchCount = atPathQuery !== null && pathListingData ? pathListingData.entries?.length ?? 0 : atMatches.length;
+  // A listing's own answer counts every match, not just the rows the menu
+  // shows; only the server's cap makes that count a lower bound.
+  const atMatchCountCapped = atPathQuery !== null && Boolean(pathListingData?.truncated);
 
   // Open/reset the menu whenever the @token appears or changes (as the slash
   // menu does: Escape closes it, the next keystroke re-opens it).
@@ -1130,9 +1161,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   // Fetch the file index when the menu opens. The server caches per cwd for
   // ~10s, so re-opening refreshes cheaply; while typing nothing refetches.
-  const atTokenActive = atQuery !== null;
+  // A path query never reads it: the index holds only the cwd's files.
+  const atIndexTokenActive = atQuery !== null && atPathQuery === null;
   useEffect(() => {
-    if (!atTokenActive || !cwd) return;
+    if (!atIndexTokenActive || !cwd) return;
     const meta = fileIndexMetaRef.current;
     if (meta && meta.cwd === cwd && Date.now() - meta.fetchedAt < 10_000) return;
     if (fileIndexFetchingRef.current === cwd) return;
@@ -1156,7 +1188,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         fileIndexFetchingRef.current = null;
         setFileIndexLoading(false);
       });
-  }, [atTokenActive, cwd]);
+  }, [atIndexTokenActive, cwd]);
 
   // ── # session autocomplete ──────────────────────────────────────────────
   // The composer's project root (from the catalogue) ranks that project's
@@ -1172,19 +1204,16 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       : []
   ), [hashQuery, hashSessions, currentProjectRoot]);
 
-  // A query of several words that matches nothing is prose after a `#tag`, not
-  // a search: the menu closes rather than stay up (taking the arrow keys) for
-  // the rest of the line.
-  const hashGaveUp = hashQuery !== null && hashSessions !== null && hashMatches.length === 0 && /\s/.test(hashQuery.query);
-  const hashTokenKey = hashQuery === null || hashGaveUp ? null : `${hashQuery.start}:${hashQuery.query}`;
+  const hashTokenKey = hashQuery === null ? null : `${hashQuery.start}:${hashQuery.query}`;
   const {
-    open: hashMenuOpen, index: hashActiveIndex, select: setHashActiveIndex, close: closeHashMenu,
+    open: hashTokenOpen, index: hashActiveIndex, select: setHashActiveIndex, close: closeHashMenu,
   } = useTokenMenu(hashTokenKey, hashMatches.length);
+  const hashMenuOpen = hashTokenOpen && showCompletionMenu(hashQuery?.query ?? null, hashMatches.length, hashLoading);
 
-  // Fetch the session catalogue when the menu opens, once per component
-  // instance; the server caches its own scan.
+  // Load from the token, not the visible rows: a pasted #query needs the
+  // catalogue before it can have a match. Esc still dismisses that token.
   useEffect(() => {
-    if (!hashMenuOpen || hashSessions !== null || hashFetchingRef.current) return;
+    if (!hashTokenOpen || hashSessions !== null || hashFetchingRef.current) return;
     hashFetchingRef.current = true;
     setHashLoading(true);
     fetch("/api/sessions")
@@ -1200,7 +1229,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         hashFetchingRef.current = false;
         setHashLoading(false);
       });
-  }, [hashMenuOpen, hashSessions]);
+  }, [hashTokenOpen, hashSessions]);
 
   const applyHashCompletion = useCallback((session: SessionInfo) => {
     if (!hashQuery) return;
@@ -1312,7 +1341,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   useEffect(() => {
     const textarea = textareaRef.current;
-    setArgumentCompletions([]);
+    // Runs after every keystroke. Set state only when there is something to
+    // clear: a new [] each time queues a normal-priority render that fast key
+    // events never let finish, and after 50 keystroke commits with it waiting
+    // React throws "Maximum update depth exceeded" from the next onChange,
+    // which loses that keystroke's character.
+    if (argumentCompletionsRef.current.length > 0) setArgumentCompletions([]);
     argumentCompletionSnapshotRef.current = null;
     argumentCompletionAbortRef.current?.abort();
     argumentCompletionAbortRef.current = null;
@@ -1530,7 +1564,28 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         hash: { open: hashMenuOpen && hashQuery !== null, index: hashActiveIndex, items: hashMatches },
         value,
       });
-      if (action.type === "native") return;
+      if (action.type === "native") {
+        // Tab nests the Markdown list items the selection touches; anywhere
+        // else the key keeps its native focus move. Shift+Tab moves them back
+        // out one level. The menus above have already taken their keys.
+        const composingNow = isComposingRef.current || nativeEvent.isComposing || nativeEvent.keyCode === 229;
+        if (e.key === "Tab" && !composingNow && !extensionUiOpen && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          const ta = e.currentTarget;
+          const indentEdit = getMarkdownListIndentEdit(
+            ta.value,
+            ta.selectionStart,
+            ta.selectionEnd,
+            e.shiftKey ? "outdent" : "indent",
+          );
+          if (indentEdit) {
+            e.preventDefault();
+            replaceTextareaRange(ta, indentEdit.start, indentEdit.end, indentEdit.text);
+            ta.setSelectionRange(indentEdit.selectionStart, indentEdit.selectionEnd);
+            scrollTextareaCaretIntoView(ta);
+          }
+        }
+        return;
+      }
       e.preventDefault();
       switch (action.type) {
         case "prevent":
@@ -1641,7 +1696,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   // palette opens, so toggles made in the skills panel are reflected on the
   // next open. Failures degrade silently to the unannotated palette.
   useEffect(() => {
-    if (!slashMenuOpen || !cwd) return;
+    if (!slashTokenOpen || !cwd) return;
     const requestCwd = cwd;
     let cancelled = false;
     setSkillDormancyState({ cwd: requestCwd, values: {} });
@@ -1662,7 +1717,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     return () => {
       cancelled = true;
     };
-  }, [slashMenuOpen, cwd]);
+  }, [slashTokenOpen, cwd]);
 
   useEffect(() => {
     slashItemRefs.current.length = displayedSlashCommands.length;
@@ -1777,7 +1832,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         border: 0,
         background: "transparent",
         padding: compact ? 0 : "0 16px 8px",
-        paddingRight: compact ? 0 : isMobile ? 16 : 52, // desktop: 16px base + 36px for ChatMinimap alignment
+        // The transcript's right side: its 16px padding, the ChatMinimap's 36px
+        // on a desktop, and its scrollbar's gutter, measured by ChatWindow (#1991).
+        paddingRight: compact ? 0 : `calc(${isMobile ? 16 : 52}px + var(--chat-scrollbar, 0px))`,
         opacity: builtinCommandPending ? 0.5 : 1,
         transition: "opacity 0.15s",
       }}
@@ -2087,7 +2144,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                       <span style={{ flexShrink: 0, fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-dim)", paddingTop: 1 }}>
                         {index + 1}
                       </span>
-                      <span style={{ minWidth: 0, display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2, overflow: "hidden", overflowWrap: "anywhere" }}>
+                      <span style={{ minWidth: 0, display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2, overflow: "hidden", overflowWrap: "anywhere", unicodeBidi: "plaintext", textAlign: "start" }}>
                         {item}
                       </span>
                     </button>
@@ -2229,11 +2286,17 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             </div>
           )}
           {atMenuOpen && atQuery !== null && !extensionUiOpen && (() => {
-            const indexLoading = fileIndexLoading && (!fileIndex || fileIndex.cwd !== cwd);
-             const matchCountLabel = atMatches.length === 1 ? t("chat.match") : t("chat.matches", { count: atMatches.length });
+            // Provisional rows stand in while a listing loads; only a prefix
+            // that names a new directory, or nothing at all, waits.
+            const indexLoading = atPathQuery !== null
+              ? pathListing.loading && !pathListing.failed && atMatches.length === 0
+              : fileIndexLoading && (!fileIndex || fileIndex.cwd !== cwd);
+             const matchCountLabel = atMatchCountCapped
+               ? t("chat.manyMatches", { count: atMatchCount })
+               : atMatchCount === 1 ? t("chat.match") : t("chat.matches", { count: atMatchCount });
             // With a truncated index, local results are provisional — the
             // debounced server search over the full listing replaces them.
-            const truncatedHint = fileIndex?.truncated && !serverResultInUse
+            const truncatedHint = atPathQuery === null && fileIndex?.truncated && !serverResultInUse
                ? (atQuery.query ? t("chat.searchingAll") : t("chat.indexTruncated"))
               : "";
             return (
@@ -2286,7 +2349,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                   ) : (
                     atMatches.map((entry, index) => {
                       const active = index === atActiveIndex;
-                      const name = entry.path.split("/").pop() ?? entry.path;
+                      const name = entry.path.slice(lastPathSeparator(entry.path) + 1) || entry.path;
                       const dirPrefix = entry.path.slice(0, entry.path.length - name.length);
                       return (
                         <button
@@ -2515,7 +2578,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               fontFamily: "inherit",
               minHeight: compact ? 96 : 24,
               maxHeight: COMPOSER_MAX_HEIGHT,
-              overflow: "auto",
+              overflowX: "hidden",
+              overflowY: "hidden",
             }}
           />
 
@@ -2569,9 +2633,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 <button
                   onClick={() => sendQueued("followup")}
                   disabled={!canQueueStreamingMessage}
-                  title={`${t("chat.followUpHint")} (${isMobile ? "Ctrl/Cmd+" : ""}Alt/Option+Enter)`}
+                  title={`${t("chat.followUpHint")} (${enterSendMode === "ctrlEnter" ? "Ctrl/Cmd+" : ""}Alt/Option+Enter)`}
                   aria-label={t("chat.followUp")}
-                  aria-keyshortcuts={isMobile ? "Control+Alt+Enter Meta+Alt+Enter" : "Alt+Enter"}
+                  aria-keyshortcuts={enterSendMode === "ctrlEnter" ? "Control+Alt+Enter Meta+Alt+Enter" : "Alt+Enter"}
                   style={{
                     display: "flex", alignItems: "center", gap: 5,
                     padding: "7px 12px",

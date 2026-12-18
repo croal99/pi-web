@@ -30,7 +30,9 @@ export interface ComposerListMenu {
 export interface ComposerKeyState {
   now: number;
   lastCompositionEndAt: number;
+  /** A phone keyboard: its Enter breaks lines, so menus take only the send shortcut. */
   isMobile: boolean;
+  /** The send shortcut in effect (`useEnterSendMode`: a phone without a choice uses Ctrl/Cmd+Enter). */
   enterSendMode: "enter" | "ctrlEnter";
   isStreaming: boolean;
   /** An extension's dialog is open: it hides the menus, which must not take keys then. */
@@ -92,12 +94,12 @@ const SLASH_ARROWS: Readonly<Record<string, SlashDirection>> = {
 export function composerKeyAction(event: ComposerKeyEvent, state: ComposerKeyState): ComposerKeyAction {
   const { key, isComposing } = event;
   const enterKey = key === "Enter" && !event.shiftKey;
-  const sendShortcut = state.isMobile || state.enterSendMode === "ctrlEnter"
+  const sendShortcut = state.enterSendMode === "ctrlEnter"
     ? enterKey && (event.ctrlKey || event.metaKey)
     : enterKey;
   // Popup menus and the IME guard take plain Enter in either send mode on a
-  // desktop keyboard. Mobile keyboards insert a line break on Enter, so they
-  // keep using the send shortcut there.
+  // desktop keyboard. On a phone they take the send shortcut: plain Enter
+  // breaks the line there unless Enter is the one that sends.
   const acceptShortcut = state.isMobile ? sendShortcut : enterKey;
   const recentlyComposed = state.now - state.lastCompositionEndAt < COMPOSITION_END_ENTER_GRACE_MS;
 
@@ -134,12 +136,12 @@ export function composerKeyAction(event: ComposerKeyEvent, state: ComposerKeySta
     if (accepts && history.items[history.index]) return { type: "applyHistory", index: history.index };
   }
 
-  // The slash menu keeps its keys during a composition too, as it always has.
-  if (state.slash.open && !state.extensionUiOpen) {
-    const direction = SLASH_ARROWS[key];
-    if (direction) return { type: "moveSlash", direction };
-    if (key === "Escape") return { type: "closeSlash" };
+  // A loading menu can be dismissed, but cannot navigate until it has rows.
+  if (state.slash.open && menusTakeKeys) {
     const selected = state.slash.selected;
+    const direction = SLASH_ARROWS[key];
+    if (direction && selected) return { type: "moveSlash", direction };
+    if (key === "Escape") return { type: "closeSlash" };
     if (key === "Tab" && selected) return { type: "applySlash" };
     if (acceptShortcut && selected) {
       return sendShortcut && submitsSlashCommandOnEnter(state.value, selected, state.isStreaming)
@@ -160,10 +162,12 @@ export function composerKeyAction(event: ComposerKeyEvent, state: ComposerKeySta
 
   const { hash } = state;
   if (hash.open && menusTakeKeys) {
-    if (key === "ArrowDown") return { type: "selectHash", index: cycleListIndex(hash.index, hash.items.length, 1) };
-    if (key === "ArrowUp") return { type: "selectHash", index: cycleListIndex(hash.index, hash.items.length, -1) };
     if (key === "Escape") return { type: "closeHash" };
-    if (accepts && hash.items[hash.index]) return { type: "applyHash", index: hash.index };
+    if (hash.items[hash.index]) {
+      if (key === "ArrowDown") return { type: "selectHash", index: cycleListIndex(hash.index, hash.items.length, 1) };
+      if (key === "ArrowUp") return { type: "selectHash", index: cycleListIndex(hash.index, hash.items.length, -1) };
+      if (accepts) return { type: "applyHash", index: hash.index };
+    }
   }
 
   if (key === "ArrowUp" && !isComposing && !state.isStreaming && history.items.length > 0 && state.value.trim().length === 0) {
